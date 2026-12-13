@@ -1,0 +1,18 @@
+[Unit]
+Description=A08 Device 1 main program (touch HMI, fault detection)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=a08
+WorkingDirectory=/home/a08/a08_software
+# Root (+): move the text console away from the SPI display (tty7 is empty), stop the cursor and kernel messages
+ExecStartPre=+/bin/sh -c "chvt 7; echo 0 > /sys/class/graphics/fbcon/cursor_blink; dmesg -n 1"
+ExecStart=/usr/bin/python3 /home/a08/a08_software/d1/d1_main.py --service
+Restart=on-failure
+RestartSec=2
+# do not let a hanging stop delay the power-off by 90 s (d1_main ignored SIGTERM once, 12.12.2026)
+TimeoutStopSec=5
+
+[Install]
+WantedBy=multi-user.target

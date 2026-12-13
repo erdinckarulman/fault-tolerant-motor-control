@@ -1,0 +1,6 @@
+{
+  "_note": "D2 settings for both kits (same wiring since 09.12.2026). Copy to ~/a08_d2.json. Divider 10k top / 2,2k bottom: factor (10k + 2,2k) / 2,2k = 5.545, 12 V motor -> 2,16 V at AIN0, plus 1k series resistors. k_e 2.7 is a data-sheet estimate (12 V / 4300 min^-1 at no load, minus losses) so the Back-EMF mode runs; check it on each kit with a CSV log in Back-EMF mode: k_e_new = k_e x mean(n_bemf) / mean(n_opt), and change it only in ~/a08_d2.json on that Pi.",
+  "kit": "A08",
+  "divider_factor": 5.545,
+  "k_e_mV_per_rpm": 2.7
+}

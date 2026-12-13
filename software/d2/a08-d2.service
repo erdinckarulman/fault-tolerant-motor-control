@@ -1,0 +1,17 @@
+[Unit]
+Description=A08 Device 2 main program (motor, optical and Back-EMF speed, PI control)
+After=network-online.target pigpiod.service
+Wants=network-online.target
+Requires=pigpiod.service
+
+[Service]
+User=a08
+WorkingDirectory=/home/a08/a08_software
+ExecStart=/usr/bin/python3 -u /home/a08/a08_software/d2/d2_main.py --service
+Restart=on-failure
+RestartSec=2
+# do not let a hanging stop delay the power-off by 90 s (d1_main ignored SIGTERM once, 12.12.2026)
+TimeoutStopSec=5
+
+[Install]
+WantedBy=multi-user.target
