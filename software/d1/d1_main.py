@@ -19,7 +19,9 @@ import a08_common as A
 # Motor model for fault detection: rpm = MODEL_K * (duty - MODEL_DEADBAND), first order with MODEL_TAU_S
 MODEL_K = 95.0                  # rpm per % duty   [HOME 12.12.2026: duty 22.7 / 29.5 / 36.3 % -> 307 / 1000 / 1601 rpm; residual within +/-30]
 MODEL_DEADBAND = 19.2           # % duty           [HOME 12.12.2026; the 29.11 values 67 / 15 were off by +200 at 300 and -170 at 1600 rpm; lab kit: log 300 / 1000 / 1600, fit K and dead band from duty and speed]
-MODEL_DEADBAND_BEMF = 24.2      # % duty in Back-EMF mode: the PWM is off 9 ... 14 ms per cycle for the measurement [HOME 12.12.2026: 32.7 / 37.5 % -> 880 / 1191 rpm]
+# Back-EMF mode (the PWM is off 8 ... 14 ms per cycle for the measurement): measured (duty %, rpm) points, linear between them.
+# [LAB 14.12.2026, mean of CSV 111123 + 113715: error within +/-55 rpm from 300 to 2100; one line was off by up to 146]
+MODEL_BEMF_TABLE = ((25.9, 300), (29.1, 600), (34.4, 1000), (40.0, 1400), (46.8, 1800), (53.2, 2100))
 MODEL_TAU_S = 0.3               # s                [ASSUMP, worm gear load]
 # Fault: |model - optical| > threshold for 0,5 s -> fault, latched until FAULT RESET
 FAULT_THRESHOLD_RPM = 400.0     # [TEAM]
@@ -29,12 +31,26 @@ SETTLE_S = 1.0                  # no check for 1 s after START or a target chang
 KP, KI = 0.02, 0.15             # PI on D2, tested on the home kit 29.11.2026
 TARGET_STEP_RPM = 50            # arrows +/-50
 TARGET_MIN_RPM = 300            # below this the motor sticks and slips, so the target is 0 or >= 300 (home kit 12.12.2026)
-TARGET_MAX_RPM = 1600           # the optical sensor loses edges above about 1900 min^-1 (test 12.12.2026)
+TARGET_MAX_RPM = 4300           # motor no-load speed at 12 V (data sheet); the old 1600 cap is gone since the LM393 runs at 3.3 V (14.12.2026)
 DRAW_S = 0.2                    # screen and graph update [TEAM]
 
 DATA = os.path.expanduser("~/a08_data")   # settings, touch calibration, logs (USB stick: /mnt)
 os.makedirs(DATA, exist_ok=True)
 SETTINGS = os.path.join(DATA, "settings_d1.json")
+
+
+
+def table_rpm(duty, t=MODEL_BEMF_TABLE):
+    """Model speed from the duty table: linear between the points, the end slopes go on outside
+    (100 % gives about 4300 rpm, the no-load speed), never below 0."""
+    i = 1
+    while i < len(t) - 1 and duty > t[i][0]:
+        i += 1
+    (d0, n0), (d1, n1) = t[i - 1], t[i]
+    return max(0.0, n0 + (duty - d0) * (n1 - n0) / (d1 - d0))
+
+
+assert table_rpm(34.4) == 1000 and abs(table_rpm(37.2) - 1200) < 1e-6 and table_rpm(20.0) == 0.0 and 4200 < table_rpm(100.0) < 4400
 
 
 class Core:
@@ -110,7 +126,8 @@ class Core:
     def detect(self):
         """First-order motor model from the applied duty. Residual r = model - optical speed.
         Fault if |r| > threshold for 0,5 s while running; latched until FAULT RESET."""
-        ss = MODEL_K * max(0.0, self.d2["duty"] - (MODEL_DEADBAND_BEMF if self.d2["sensor"] == "BEMF" else MODEL_DEADBAND))
+        d = self.d2["duty"]
+        ss = table_rpm(d) if self.d2["sensor"] == "BEMF" else MODEL_K * max(0.0, d - MODEL_DEADBAND)
         self.model += (ss - self.model) * min(1.0, A.CYCLE_S / MODEL_TAU_S)
         self.res = self.model - self.d2["n_opt"]
         check = (self.run and self.d2["state"] == "RUN" and self.model > FAULT_MIN_MODEL_RPM
@@ -138,7 +155,7 @@ class Core:
                 self.run, self.settle_until = True, time.monotonic() + SETTLE_S
             elif name == "target":
                 t = min(self.target + v, TARGET_MAX_RPM)
-                self.target = t if t >= TARGET_MIN_RPM else (TARGET_MIN_RPM if v > 0 else 0.0)   # 0 or 300 ... 1600, nothing between
+                self.target = t if t >= TARGET_MIN_RPM else (TARGET_MIN_RPM if v > 0 else 0.0)   # 0 or 300 ... TARGET_MAX_RPM, nothing between
                 self.settle_until = time.monotonic() + SETTLE_S
             elif name == "reset":
                 self.fault, self.over_since = False, None

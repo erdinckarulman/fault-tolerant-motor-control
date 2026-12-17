@@ -24,7 +24,7 @@ SETTINGS = "~/a08_d2.json"
 # Settings per device: copy d2_settings.json to ~/a08_d2.json on each D2 (both kits are wired the same; k_e may be
 # corrected per kit in that copy). Without the file: same divider, Back-EMF not calibrated.
 DEFAULTS = {"kit": "NO FILE", "divider_factor": 12.2 / 2.2, "k_e_mV_per_rpm": None}   # (10k + 2,2k) / 2,2k
-N_MAX = 1600.0          # min^-1, highest target speed: the optical sensor loses edges above about 1900 min^-1 (test 12.12.2026)
+N_MAX = 4300.0          # min^-1, highest target speed = motor no-load speed at 12 V (data sheet); was 1600 before the LM393 moved to 3.3 V (14.12.2026)
 RUN_MIN_PCT = 22.5      # lowest duty while running: the motor stalls at 21.5 ... 22 % and turns at about 250 min^-1 at 22.5 %,
                         # so the PI cannot stall it after the break-away at about 33 % (home kit 12.12.2026) [ASSUMP lab kit]
 RAMP_RPM = 50.0         # the target moves by at most this per cycle (1000 min^-1 per s): a step 450 -> 1600 drove the motor past
@@ -90,6 +90,16 @@ def decide(link_age, run_cmd, safe_stop, fault, bemf_ok):
     return ("RUN" if run_cmd else "STOP"), False
 
 
+
+def opt_hold(n_opt, n_ref, fresh, forced, duty, state):
+    """Optical speed implausible (blocked sensor, missing pulses) -> (hold, reference speed for the next cycle).
+    While held, the reference stays at the last good speed: a reading that only falls slowly from there must not
+    end the hold (CSV 105715 / 113715: 2228 -> 1772 -> 1391 -> 671 -> 560 released it at 560 and the PI went to 100 %)."""
+    bad = forced or not fresh or n_opt < HOLD_BELOW_RPM or n_opt < n_ref - HOLD_DROP_RPM
+    hold = bad and duty >= HOLD_MIN_PCT
+    return hold, (n_ref if hold and state == "RUN" else n_opt)
+
+
 def next_duty(state, duty, pid, target, speed, kp, ki, hold=False):
     """Duty for the next cycle in %. hold: optical speed implausible, PI paused, duty rises only slowly."""
     if state == "RUN" and target > 0.0:
@@ -107,11 +117,11 @@ def main(service=False):
     print(f"kit {s['kit']}: divider factor {s['divider_factor']:.3f}, k_e {k_e} mV/min^-1"
           + ("" if k_e else "  (Back-EMF mode not calibrated)"))
 
+    link = C.Link(C.D2_PORT, (C.D1_IP, C.D1_PORT))   # first: a second copy stops here before it touches the motor pins
     pi = d2_hw.connect()
     motor = d2_hw.Motor(pi)
     opt = d2_hw.OpticalSensor(pi)
     ads = d2_hw.ADS1115()
-    link = C.Link(C.D2_PORT, (C.D1_IP, C.D1_PORT))
     seqc = C.SeqCounter()
     cmd = {"seq": 0, "t_tx": 0, "run": False, "n_target": 0.0, "kp": 0.0, "ki": 0.0,
            "fault": False, "shutdown": False, "test_opt_fault": False, "t_echo": -1, "hold_ms": 0}
@@ -192,10 +202,9 @@ def main(service=False):
             target = cmd["n_target"] if state == "RUN" else 0.0
             ramp = min(max(target, ramp - RAMP_RPM), ramp + RAMP_RPM) if target > 0.0 else 0.0
             speed = n_bemf if sensor == "BEMF" else n_opt
-            bad_opt = sensor == "OPT" and (cmd["test_opt_fault"] or not opt.fresh or n_opt < HOLD_BELOW_RPM
-                                        or n_opt < n_prev - HOLD_DROP_RPM)
-            n_prev = n_opt
-            duty = next_duty(state, duty, pid, ramp, speed, cmd["kp"], cmd["ki"], bad_opt and duty >= HOLD_MIN_PCT)
+            hold, n_prev = (opt_hold(n_opt, n_prev, opt.fresh, cmd["test_opt_fault"], duty, state) if sensor == "OPT"
+                            else (False, n_opt))
+            duty = next_duty(state, duty, pid, ramp, speed, cmd["kp"], cmd["ki"], hold)
             motor.set_duty(duty)
 
             if now >= t_status:
@@ -260,6 +269,13 @@ def selftest():
     assert next_duty("STOP", 50.0, pid, 0, 0, 0, 0) == 30.0
     assert next_duty("NO_BEMF", 50.0, pid, 0, 0, 0, 0) == 0.0
     assert next_duty("RUN", 40.0, pid, 1000, 0, 0.02, 0.15, hold=True) == 40.5   # sensor lost: slow rise, no run-away
+    ref, held = 2313.0, []              # optical collapse at 2350 rpm (CSV 105715): hold must stay on to the end
+    for n in (2228, 1772, 1391, 671, 560):
+        h, ref = opt_hold(n, ref, True, False, 48.0, "RUN")
+        held.append(h)
+    assert held == [False, True, True, True, True] and ref == 2228
+    assert opt_hold(2200, ref, True, False, 48.0, "RUN") == (False, 2200)    # reading back: hold ends
+    assert opt_hold(0, 2000, True, False, 30.0, "STOP") == (True, 0)         # not running: reference follows
     # input check at the trust boundary
     c = parse_cmd({"seq": 1, "t_tx": 5, "run": 1, "n_target": 9999, "kp": -1, "ki": 0.15, "fault": 0})
     assert c["n_target"] == N_MAX and c["kp"] == 0.0 and c["shutdown"] is False

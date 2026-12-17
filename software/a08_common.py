@@ -27,7 +27,7 @@ class Link:
         self.peer = peer
         self.bad_frames = 0
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        # no SO_REUSEADDR: a second copy of the program must fail here, not share the port (two copies, 14.12.2026)
         self.sock.bind(("0.0.0.0", my_port))
         self.sock.setblocking(False)
 

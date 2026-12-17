@@ -15,7 +15,7 @@ from smbus2 import SMBus
 PIN_ENA = 18              # L298N ENA, hardware PWM0, header pin 12
 PIN_IN1 = 23              # L298N IN1, header pin 16
 PIN_IN2 = 24              # L298N IN2, header pin 18
-PIN_OPT = 17              # LM393 DO, header pin 11
+PIN_OPT = 17              # LM393 DO, header pin 11; LM393 at 3.3 V, DO direct to GPIO17 (no level shifter)
 
 PWM_FREQ_HZ = 1000
 SLOTS = 20                # encoder disk
@@ -50,6 +50,9 @@ class Motor:
     def set_duty(self, duty):
         """duty in % (0 ... 100)."""
         self.duty = max(0.0, min(duty, 100.0))
+        if self.duty > 0.0:               # direction again every time: another program's stop() left IN1 = 0 and the motor dead (14.12.2026)
+            self.pi.write(PIN_IN1, 1)
+            self.pi.write(PIN_IN2, 0)
         self.pi.hardware_PWM(PIN_ENA, PWM_FREQ_HZ, int(self.duty * 10_000))
 
     def ena_off(self):
