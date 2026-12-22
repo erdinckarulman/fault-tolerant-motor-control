@@ -14,10 +14,10 @@ import time
 D1_IP, D2_IP = "10.0.8.1", "10.0.8.2"
 D1_PORT, D2_PORT = 5005, 5006   # each device listens on its own port
 CYCLE_S = 0.05                  # 50 ms cycle on both devices
-LINK_OK_S = 0.5                 # no data for 0,5 s -> link not OK (flowchart v3.3)
+LINK_OK_S = 0.5                 # no data for 0,5 s -> link not OK (flowchart v3.4)
 LINK_FAULT_S = 10.0             # no data for 10 s -> link fault
 CONNECT_ATTEMPTS = 30           # start-up: 30 attempts x 1 s
-BUILD = "v0.6-2026-12-13"
+BUILD = "v0.8-2026-12-21"
 
 
 class Link:

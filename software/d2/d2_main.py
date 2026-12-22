@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-A08 Device 2 main program (flowchart Main_D2, v3.3).
+A08 Device 2 main program (flowchart Main_D2, v3.4).
 
 Order per 50 ms cycle: receive control data -> link check -> measure speed
 (optical, or Back-EMF while the fault signal is 1) -> send PWM and speed ->
@@ -35,7 +35,11 @@ HOLD_MIN_PCT = 30.0     # above this duty the motor turns for sure (home kit 06.
 HOLD_BELOW_RPM = 400.0  # optical speed below this at HOLD_MIN_PCT or more = implausible (sensor blocked or missing pulses)
 HOLD_DROP_RPM = 300.0   # optical speed falling faster than this per cycle = missing pulses (motor coasting loses < 250 rpm in 50 ms; CSV 09.12: 1611 -> 1152 -> 566)
 BEMF_AVG = 3            # Back-EMF speed = mean of the last readings; one reading is off by about +/-80 min^-1 [HOME 12.12.2026]
-HOLD_RAMP_PCT = 0.5     # duty rise per cycle while the optical speed is implausible (10 %/s: no run-away, a stuck motor still starts)
+HOLD_RAMP_PCT = 0.5     # duty rise per cycle while the optical speed is implausible and there was no good speed before
+                        # (start from standstill; 10 %/s: no run-away, a stuck motor still starts)
+TURN_MIN_RPM = 150.0    # Back-EMF speed above this = the motor turns; asked once per cycle while the optical sensor is silent
+                        # below HOLD_MIN_PCT, where a stalled motor looks the same (CSV 120915: stalls at 300 min^-1 about
+                        # every 10 s, and a lost sensor let the duty run 22.5 -> 40.4 %, 1576 min^-1) [ASSUMP lab kit]
 
 
 class PI:
@@ -76,7 +80,7 @@ def parse_cmd(m):
 
 def decide(link_age, run_cmd, safe_stop, fault, bemf_ok):
     """
-    Link check and state of this cycle (flowchart v3.3).
+    Link check and state of this cycle (flowchart v3.4).
     Returns (state, safe_stop). Safe stop holds target 0 until D1 sends run = 0, then a new START.
     """
     if link_age >= C.LINK_OK_S:
@@ -91,19 +95,23 @@ def decide(link_age, run_cmd, safe_stop, fault, bemf_ok):
 
 
 
-def opt_hold(n_opt, n_ref, fresh, forced, duty, state):
+def opt_hold(n_opt, n_ref, fresh, forced, duty, state, turning=False):
     """Optical speed implausible (blocked sensor, missing pulses) -> (hold, reference speed for the next cycle).
     While held, the reference stays at the last good speed: a reading that only falls slowly from there must not
-    end the hold (CSV 105715 / 113715: 2228 -> 1772 -> 1391 -> 671 -> 560 released it at 560 and the PI went to 100 %)."""
+    end the hold (CSV 105715 / 113715: 2228 -> 1772 -> 1391 -> 671 -> 560 released it at 560 and the PI went to 100 %).
+    turning: the Back-EMF says the motor turns although the sensor is silent (only asked below HOLD_MIN_PCT)."""
     bad = forced or not fresh or n_opt < HOLD_BELOW_RPM or n_opt < n_ref - HOLD_DROP_RPM
-    hold = bad and duty >= HOLD_MIN_PCT
+    hold = (bad and duty >= HOLD_MIN_PCT) or turning
     return hold, (n_ref if hold and state == "RUN" else n_opt)
 
 
-def next_duty(state, duty, pid, target, speed, kp, ki, hold=False):
-    """Duty for the next cycle in %. hold: optical speed implausible, PI paused, duty rises only slowly."""
+def next_duty(state, duty, pid, target, speed, kp, ki, hold=False, freeze=False):
+    """Duty for the next cycle in %. hold: optical speed implausible, PI paused (integrator kept, not reset).
+    freeze: the motor was turning before -> the duty stays; else (start from standstill) it rises slowly."""
     if state == "RUN" and target > 0.0:
-        return min(duty + HOLD_RAMP_PCT, 100.0) if hold else pid.step(target, speed, kp, ki, RUN_MIN_PCT)
+        if hold:
+            return duty if freeze else min(duty + HOLD_RAMP_PCT, 100.0)
+        return pid.step(target, speed, kp, ki, RUN_MIN_PCT)
     pid.reset()
     if state in ("LINK_FAULT", "NO_BEMF"):
         return 0.0                      # motor off at once
@@ -163,7 +171,7 @@ def main(service=False):
 
         # ---- main loop, every 50 ms ----
         t_next = t_status = t_print = time.monotonic()
-        seq, duty, safe_stop, state, n_prev, ramp = 0, 0.0, True, "WAIT", 0.0, 0.0
+        seq, duty, safe_stop, state, n_prev, ramp, opt_bad = 0, 0.0, True, "WAIT", 0.0, 0.0, False
         pid, bemf_hist = PI(), collections.deque(maxlen=BEMF_AVG)
         while True:
             receive()
@@ -191,10 +199,19 @@ def main(service=False):
                 (C.log_error if new_state in ("LINK_FAULT", "NO_BEMF") else print)(f"D2: state {state} -> {new_state}")
                 state = new_state
 
-            # send PWM (duty of the past cycle) and speed to D1
+            # optical sensor silent below HOLD_MIN_PCT after a good speed: stalled motor or lost sensor? One Back-EMF sample decides
+            turning = False
+            if (sensor == "OPT" and state == "RUN" and k_e and duty < HOLD_MIN_PCT and n_prev > 0.0
+                    and (cmd["test_opt_fault"] or not opt.fresh)):
+                try:
+                    turning = d2_hw.bemf_sample(motor, ads, s["divider_factor"])[0] * 1000.0 / k_e > TURN_MIN_RPM
+                except OSError as e:
+                    print(f"Back-EMF read failed: {e}")
+
+            # send PWM (duty and opt_bad of the past cycle) and speed to D1
             link.send({"t": "state", "seq": seq, "t_tx": int((now - t0) * 1000),
                        "n_opt": round(n_opt), "n_bemf": round(n_bemf), "sensor": sensor,
-                       "duty": round(duty, 1), "state": state, "t_echo": cmd["t_tx"],
+                       "duty": round(duty, 1), "state": state, "opt_bad": int(opt_bad), "t_echo": cmd["t_tx"],
                        "hold_ms": round((time.monotonic() - last_rx) * 1000) if last_rx else 0})
             seq += 1
 
@@ -202,9 +219,10 @@ def main(service=False):
             target = cmd["n_target"] if state == "RUN" else 0.0
             ramp = min(max(target, ramp - RAMP_RPM), ramp + RAMP_RPM) if target > 0.0 else 0.0
             speed = n_bemf if sensor == "BEMF" else n_opt
-            hold, n_prev = (opt_hold(n_opt, n_prev, opt.fresh, cmd["test_opt_fault"], duty, state) if sensor == "OPT"
-                            else (False, n_opt))
-            duty = next_duty(state, duty, pid, ramp, speed, cmd["kp"], cmd["ki"], hold)
+            hold, n_prev = (opt_hold(n_opt, n_prev, opt.fresh, cmd["test_opt_fault"], duty, state, turning)
+                            if sensor == "OPT" else (False, n_opt or n_bemf))   # optical dead: the Back-EMF speed is the last good speed after a FAULT RESET
+            opt_bad = hold and state == "RUN" and n_prev > 0.0   # motor was turning, optical speed implausible: D1 sets the sensor fault after 0,5 s
+            duty = next_duty(state, duty, pid, ramp, speed, cmd["kp"], cmd["ki"], hold, opt_bad)
             motor.set_duty(duty)
 
             if now >= t_status:
@@ -268,7 +286,11 @@ def selftest():
     assert decide(0.1, True, False, True, False)[0] == "NO_BEMF"
     assert next_duty("STOP", 50.0, pid, 0, 0, 0, 0) == 30.0
     assert next_duty("NO_BEMF", 50.0, pid, 0, 0, 0, 0) == 0.0
-    assert next_duty("RUN", 40.0, pid, 1000, 0, 0.02, 0.15, hold=True) == 40.5   # sensor lost: slow rise, no run-away
+    assert next_duty("RUN", 40.0, pid, 1000, 0, 0.02, 0.15, hold=True) == 40.5   # no pulses at a start: slow rise, no run-away
+    pid.integ = 123.0                   # sensor lost while turning: duty frozen, PI integrator kept (not reset)
+    assert next_duty("RUN", 22.5, pid, 300, 0, 0.02, 0.15, hold=True, freeze=True) == 22.5 and pid.integ == 123.0
+    assert opt_hold(0, 300, False, False, 22.5, "RUN") == (False, 0)             # silent below 30 %, no Back-EMF answer: as before, PI acts
+    assert opt_hold(0, 300, False, False, 22.5, "RUN", True) == (True, 300)      # Back-EMF: motor turns -> hold, reference kept
     ref, held = 2313.0, []              # optical collapse at 2350 rpm (CSV 105715): hold must stay on to the end
     for n in (2228, 1772, 1391, 671, 560):
         h, ref = opt_hold(n, ref, True, False, 48.0, "RUN")

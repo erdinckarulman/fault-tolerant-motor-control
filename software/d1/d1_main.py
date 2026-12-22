@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-A08 Device 1: touch HMI, motor model, fault detection, CSV logging (flowchart Main_D1 v3.3).
+A08 Device 1: touch HMI, motor model, fault detection, CSV logging (flowchart Main_D1 v3.4).
 
 Two threads:
   Core.loop  every 50 ms: receive from D2 -> link check -> model + fault detection -> send to D2 -> log
@@ -25,7 +25,7 @@ MODEL_BEMF_TABLE = ((25.9, 300), (29.1, 600), (34.4, 1000), (40.0, 1400), (46.8,
 MODEL_TAU_S = 0.3               # s                [ASSUMP, worm gear load]
 # Fault: |model - optical| > threshold for 0,5 s -> fault, latched until FAULT RESET
 FAULT_THRESHOLD_RPM = 400.0     # [TEAM]
-FAULT_PERSIST_S = 0.5           # [TEAM, flowchart v3.3]
+FAULT_PERSIST_S = 0.5           # [TEAM, flowchart v3.4]
 FAULT_MIN_MODEL_RPM = 800.0     # no check below this model speed [TEAM]
 SETTLE_S = 1.0                  # no check for 1 s after START or a target change (start-up transient; the model has the lag)
 KP, KI = 0.02, 0.15             # PI on D2, tested on the home kit 29.11.2026
@@ -62,7 +62,7 @@ class Core:
         self.seqc = A.SeqCounter()
         self.t0 = time.monotonic()
         self.seq = 0
-        # operator values: start with target 0, run 0, fault 0 (flowchart v3.3)
+        # operator values: start with target 0, run 0, fault 0 (flowchart v3.4)
         self.target, self.run, self.fault, self.test = 0.0, False, False, False
         self.kp, self.ki, self.thr = KP, KI, FAULT_THRESHOLD_RPM
         try:
@@ -76,7 +76,8 @@ class Core:
         self.last_rx = None                             # arrival time of the last D2 state frame
         self.echo = (-1, 0.0)                           # (D2 time stamp, arrival) for D2's latency
         self.rtt = None
-        self.connected, self.conn_fault, self.attempt = False, False, 0
+        self.connected, self.conn_fault = False, False
+        self.t_wait0 = time.monotonic()                 # start of the wait for D2 (shown as a counter)
         # model and fault detection
         self.model = self.res = 0.0
         self.over_since, self.settle_until = None, 0.0
@@ -96,7 +97,7 @@ class Core:
             t = time.monotonic()
             try:
                 if m["t"] == "state" and self.seqc.check(int(m["seq"])):
-                    self.d2 = {k: m[k] for k in ("n_opt", "n_bemf", "duty", "sensor", "state")}
+                    self.d2 = {k: m[k] for k in ("n_opt", "n_bemf", "duty", "sensor", "state")} | {"opt_bad": m.get("opt_bad", 0)}
                     self.last_rx, self.echo, self.connected = t, (int(m["t_tx"]), t), True
                     if m["t_echo"] > 0:                 # latency = now - own send time - hold time on D2
                         self.rtt = (t - self.t0) * 1000 - m["t_echo"] - m["hold_ms"]
@@ -125,18 +126,23 @@ class Core:
     # ---------------------------------------------------------------- model and fault detection
     def detect(self):
         """First-order motor model from the applied duty. Residual r = model - optical speed.
-        Fault if |r| > threshold for 0,5 s while running; latched until FAULT RESET."""
+        Fault if |r| > threshold for 0,5 s while running, or if D2 reports the optical speed implausible
+        for 0,5 s (opt_bad: no plausible pulses although the motor turns; D2 freezes the duty meanwhile, so the
+        model would never see it below FAULT_MIN_MODEL_RPM). Latched until FAULT RESET."""
         d = self.d2["duty"]
         ss = table_rpm(d) if self.d2["sensor"] == "BEMF" else MODEL_K * max(0.0, d - MODEL_DEADBAND)
         self.model += (ss - self.model) * min(1.0, A.CYCLE_S / MODEL_TAU_S)
         self.res = self.model - self.d2["n_opt"]
         check = (self.run and self.d2["state"] == "RUN" and self.model > FAULT_MIN_MODEL_RPM
                  and time.monotonic() > self.settle_until)
-        if check and abs(self.res) > self.thr:
+        bad = (self.run and self.d2["state"] == "RUN" and bool(self.d2.get("opt_bad"))
+               and time.monotonic() > self.settle_until)
+        if (check and abs(self.res) > self.thr) or bad:
             self.over_since = self.over_since or time.monotonic()
             if time.monotonic() - self.over_since >= FAULT_PERSIST_S and not self.fault:
                 self.fault = True
-                print(f"D1: SENSOR FAULT, residual {self.res:.0f} rpm", flush=True)
+                print("D1: SENSOR FAULT, " + ("D2 reports the optical speed implausible" if bad
+                                              else f"residual {self.res:.0f} rpm"), flush=True)
         else:
             self.over_since = None
 
@@ -202,17 +208,10 @@ class Core:
 
     # ---------------------------------------------------------------- main loop (thread)
     def loop(self):
-        for self.attempt in range(1, A.CONNECT_ATTEMPTS + 1):    # start-up: 30 attempts x 1 s
-            with self.lock:
-                self.send()
-            for _ in range(20):                         # 1 s, but go on as soon as D2 answers
-                self.wait(A.CYCLE_S)
-                if self.connected or self.shutdown:
-                    break
-            if self.connected or self.shutdown:
-                break
-        else:
-            self.conn_fault = True                      # connection fault, continue with link supervision
+        # Start-up: no separate connect loop and no hard limit (team change 18.12.2026). The main loop sends
+        # the control frame every 50 ms from the start, so D2 is answered as soon as its Wi-Fi is up. The screen
+        # shows "WAITING FOR D2" with the elapsed seconds; after CONNECT_ATTEMPTS s one connection fault goes
+        # into the error log, the wait goes on.
         n_shut, t_next = 0, time.monotonic()
         while not self.done:
             with self.lock:
@@ -224,9 +223,10 @@ class Core:
                 else:
                     self.run, self.target = False, 0.0  # no link: target 0 (D2 makes a safe stop)
                 name, col = self.status_text()
-                if col == "red" and name != self.err:   # new fault state -> error log
-                    A.log_error("D1: " + name)
-                self.err = name if col == "red" else None
+                key = name.split("  ")[0]               # state without the seconds counter
+                if col == "red" and key != self.err:    # new fault state -> error log
+                    A.log_error("D1: " + key)
+                self.err = key if col == "red" else None
                 self.send()                             # control data = heartbeat
                 if self.shutdown:
                     n_shut += 1
@@ -240,12 +240,16 @@ class Core:
 
     def status_text(self):
         if not self.connected:
-            return ("CONNECTION FAULT", "red") if self.conn_fault else (f"CONNECTING {self.attempt}/30", "amber")
+            waited = time.monotonic() - self.t_wait0
+            if waited >= A.CONNECT_ATTEMPTS and not self.conn_fault:
+                self.conn_fault = True                  # logged once, the wait goes on without a limit
+                A.log_error(f"D1: connection fault, no data from D2 after {A.CONNECT_ATTEMPTS} s, still waiting")
+            return f"WAITING FOR D2  {waited:.0f} s", "amber"
         age, st = self.age(), self.d2["state"]
-        if age >= A.LINK_FAULT_S:
-            return "LINK FAULT", "red"
+        if age >= A.LINK_FAULT_S:                       # D1 keeps sending every 50 ms, so the link comes back by itself
+            return f"LINK FAULT  waiting for D2  {age:.0f} s", "red"
         if age >= A.LINK_OK_S:
-            return "LINK LOST", "amber"
+            return f"LINK LOST  waiting for D2  {age:.0f} s", "amber"
         if st == "NO_BEMF":
             return "FAULT: k_e missing on D2, motor off", "red"
         if self.fault:
