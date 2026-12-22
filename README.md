@@ -65,19 +65,23 @@ flowchart LR
 - **Device 1** has a simple model of the motor: from the duty it knows which speed to expect.
   The difference between this model and the optical speed is the residual. If the residual stays
   above 400 rpm for 0.5 s, Device 1 sets the fault signal.
+- Device 2 also checks the optical speed itself. If the pulses stop while the motor turns, it keeps
+  the duty where it is and reports this. After 0.5 s of that, Device 1 sets the fault signal too.
 - With the fault signal set, Device 2 stops trusting the optical sensor. Once per cycle it switches
   the PWM off for a few milliseconds, measures the voltage the spinning motor generates (Back-EMF)
   and calculates the speed from it.
 - The link is supervised on both sides. No data for 0.5 s means a safe stop of the motor, and it
   only starts again after a new START.
+- At start-up Device 1 waits for Device 2 as long as it takes and shows the seconds on the screen.
+  After 30 s it writes one entry to the error log and keeps waiting.
 
 ### Software flowchart
 
-Both programs side by side (Device 1 left, Device 2 right), from start-up and connection attempts
-through the 50 ms main loop to shutdown. Click to open it in full size. The target ramp and the
-lowest duty described further down were added later and are not drawn in it.
+Both programs side by side (Device 1 left, Device 2 right), from start-up through the 50 ms main
+loop to shutdown. Click to open it in full size. The target ramp, the lowest duty and the Back-EMF
+check for a lost sensor described further down were added later and are not drawn in it.
 
-[![Software flowchart of Device 1 and Device 2](docs/software_flowchart_v3.3.svg)](docs/software_flowchart_v3.3.svg)
+[![Software flowchart of Device 1 and Device 2](docs/software_flowchart_v3.4.svg)](docs/software_flowchart_v3.4.svg)
 
 ## Hardware
 
@@ -136,6 +140,13 @@ motor went up to about 3300 rpm before the fault was detected.
 
 Now the hold compares with the last good speed instead of the previous reading, so it only ends when
 the reading really comes back. The recorded values from this run are part of the self-test.
+
+**At low speed a lost sensor looked like a stalled motor.** The hold only worked above 30 % duty, where
+the motor turns for sure. Below that, no pulses can also mean that the motor has stopped, and then the
+controller has to push. So at 300 rpm a lost sensor still let the duty climb from 22.5 % to 40.4 % and
+the motor went to 1576 rpm. Device 1 could not catch it either, because its model is not checked at
+low speed. Now Device 2 takes one Back-EMF sample in this case. If the motor turns, the sensor is the
+problem: the duty stays where it is, Device 2 reports it, and Device 1 sets the fault after 0.5 s.
 
 **The motor did not turn at all, at 100 % duty.** The wiring was fine. Two copies of the program were
 running, and when one was stopped it switched the motor driver off for the other one. A second copy now
