@@ -77,11 +77,17 @@ flowchart LR
 
 ### Software flowchart
 
-Both programs side by side (Device 1 left, Device 2 right), from start-up through the 50 ms main
-loop to shutdown. Click to open it in full size. The target ramp, the lowest duty and the Back-EMF
-check for a lost sensor described further down were added later and are not drawn in it.
+One chart per device, from start-up through the 50 ms main loop to shutdown. Click a chart to open it
+in full size. Three later additions are not drawn: a ramp on the target speed, a lowest duty of 22.5 %
+while the motor runs, and the Back-EMF check for a lost sensor.
 
-[![Software flowchart of Device 1 and Device 2](docs/software_flowchart_v3.4.svg)](docs/software_flowchart_v3.4.svg)
+**Device 1 (touch panel, fault detection)**
+
+[![Software flowchart of Device 1](docs/software_flowchart_v3.4_device1.svg)](docs/software_flowchart_v3.4_device1.svg)
+
+**Device 2 (motor, sensors)**
+
+[![Software flowchart of Device 2](docs/software_flowchart_v3.4_device2.svg)](docs/software_flowchart_v3.4_device2.svg)
 
 ## Hardware
 
@@ -110,52 +116,6 @@ shutdown) and STATUS (CPU, RAM, temperature, uptime, packet errors and latency o
 The screen is drawn with pygame straight into the framebuffer, so no desktop is needed.
 
 <img src="media/hmi_graph.jpg" width="480" alt="Graph page">
-
-## Things that went wrong on the way
-
-**The optical sensor goes blind at high speed.** At first the speed reading fell apart above about
-1000 rpm. It turned out to be three separate problems: the level shifter oscillated and produced
-thousands of false edges per second, a 100 µs glitch filter removed real edges, and the disk sat too
-high in the slot. Now the sensor runs at 3.3 V without a level shifter. What is left is the sensor
-itself: its pulse shrinks faster than the speed grows, from 1.1 ms at 1018 rpm (left) to 0.3 ms at
-1984 rpm (right). A little above that, pulses go missing.
-
-![Sensor signal at 1018 rpm and 1984 rpm](media/scope_pulses.jpg)
-
-**The motor stutters at low speed.** It needs about 33 % duty to break away but keeps turning down
-to 22.5 %. After the break-away the controller cut the duty so far that the motor stalled again,
-over and over. The fix: the duty never falls below 22.5 % while running, the target moves in a ramp,
-and targets between 0 and 300 rpm are not offered.
-
-**The Back-EMF speed is noisy.** One ADC reading takes 1.2 ms and is off by up to ±80 rpm from one
-cycle to the next, and the controller passed this on to the motor. Averaging the last three readings
-halves the error without making the loop slow.
-
-**A sensor loss made the motor run away.** With no pulses the controller sees "speed 0" and goes to
-full duty. The first fix was to hold the duty when the reading drops faster than a motor can slow
-down. The lab showed the gap in it: the last part of the drop was slow enough to end the hold, and the
-motor went up to about 3300 rpm before the fault was detected.
-
-![Runaway after a sensor loss](media/plot_runaway.svg)
-
-Now the hold compares with the last good speed instead of the previous reading, so it only ends when
-the reading really comes back. The recorded values from this run are part of the self-test.
-
-**At low speed a lost sensor looked like a stalled motor.** The hold only worked above 30 % duty, where
-the motor turns for sure. Below that, no pulses can also mean that the motor has stopped, and then the
-controller has to push. So at 300 rpm a lost sensor still let the duty climb from 22.5 % to 40.4 % and
-the motor went to 1576 rpm. Device 1 could not catch it either, because its model is not checked at
-low speed. Now Device 2 takes one Back-EMF sample in this case. If the motor turns, the sensor is the
-problem: the duty stays where it is, Device 2 reports it, and Device 1 sets the fault after 0.5 s.
-
-**The motor did not turn at all, at 100 % duty.** The wiring was fine. Two copies of the program were
-running, and when one was stopped it switched the motor driver off for the other one. A second copy now
-refuses to start, and the direction pins are written again with every new duty.
-
-**A model from one motor did not fit the next.** We have two identical kits. With the numbers of the
-first one, the model on the second was up to 626 rpm off in Back-EMF mode, more than the 400 rpm fault
-threshold. A table of six measured points replaced the straight line, and the mean error in steady
-running is now about 130 rpm at most.
 
 ## Software
 
